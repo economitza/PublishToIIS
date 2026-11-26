@@ -8,8 +8,5 @@
     <add key="RowsTraspasoEmisor" value="test" xdt:Transform="Insert" />
     <add key="RowsTraspasoSecreto" xdt:Transform="Remove" xdt:Locator="Match(key)" />
     <add key="RowsTraspasoSecreto" value="{secreto:RowsTraspasoSecreto}" xdt:Transform="Insert" />
-    <!-- SI-3028: firma el enlace «Gestionar aprobación» del correo; sin ella, esos enlaces no se pueden usar -->
-    <add key="ApprovalLinkSigningKey" xdt:Transform="Remove" xdt:Locator="Match(key)" />
-    <add key="ApprovalLinkSigningKey" value="{secreto:ApprovalLinkSigningKey}" xdt:Transform="Insert" />
   </appSettings>
 </configuration>
