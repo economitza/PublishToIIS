@@ -13,5 +13,8 @@
     <add key="S3ServiceAccessKey" value="{secreto:S3ServiceAccessKey}" xdt:Transform="Insert" />
     <add key="S3ServiceSecretKey" xdt:Transform="Remove" xdt:Locator="Match(key)" />
     <add key="S3ServiceSecretKey" value="{secreto:S3ServiceSecretKey}" xdt:Transform="Insert" />
+    <!-- SI-3028: firma el enlace «Gestionar aprobación» del correo; sin ella, esos enlaces no se pueden usar -->
+    <add key="ApprovalLinkSigningKey" xdt:Transform="Remove" xdt:Locator="Match(key)" />
+    <add key="ApprovalLinkSigningKey" value="{secreto:ApprovalLinkSigningKey}" xdt:Transform="Insert" />
   </appSettings>
 </configuration>
