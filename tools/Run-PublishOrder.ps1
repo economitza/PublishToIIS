@@ -78,6 +78,7 @@ try {
     }
     # La orden en curso: la publicación mira en cada cambio de fase si la han cancelado (Start-PublishPhase).
     $env:PUBLISHTOIIS_RUNID = [string]$order.runId
+    Write-Host "Orden $($order.runId) ($($order.kind) $($order.environment) $($order.branch))"
     if ($Lane -eq 'publish') {
         # Solo hay una publicación a la vez: una marca de cambio de versión al empezar es de una ejecución muerta.
         Remove-Item (Join-Path $dataDir 'publish-swap.lock') -Force -ErrorAction SilentlyContinue
@@ -129,6 +130,7 @@ try {
 }
 catch {
     $cancelada = Get-CancelMark
+    if ($order -and $order.runId) { Write-Host "Marca de cancelación $(Join-Path $dataDir "cancel\$($order.runId)"): $([bool]$cancelada)" }
     if ($cancelada) {
         # Abortada a propósito: la publicación se ha parado antes de cambiar la versión, así que el site sigue igual.
         $quien = ($cancelada -split ' ')[0]

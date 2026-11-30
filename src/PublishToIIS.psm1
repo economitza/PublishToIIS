@@ -4633,7 +4633,7 @@ function Stop-RunningDeploy {
     "$RequestedBy $((Get-Date).ToString('o'))" | Set-Content $marca -Encoding UTF8
     $parados = @(Stop-PublishOrderChildren -Lane $Lane)
     [pscustomobject]@{
-        runId = $RunId; state = 'cancelling'; stopped = $parados
+        runId = $RunId; state = 'cancelling'; stopped = $parados; mark = $marca; markExists = (Test-Path $marca)
         message = "Cancelación pedida por ${RequestedBy}: $($parados.Count) procesos de la publicación parados; se detiene en la fase en curso y el site sigue con su versión."
     }
 }
