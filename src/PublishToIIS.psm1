@@ -6153,26 +6153,10 @@ function Request-RemoteUpdate {
     Write-Host "Actualización encolada (runId $($trig.runId))$pos. Versión actual del servidor: $antes." -ForegroundColor Gray
     if ($NoWait) { return $trig }
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $lastStatus = ''
-    $result = $null
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds $PollSeconds
-        try {
-            $result = Invoke-RestMethod -Method Get -Uri "$($ep.url)/api/result?runId=$($trig.runId)" -Headers $ep.headers -TimeoutSec 15
-        }
-        catch { continue } # el listener se reinicia al final: unos polls fallidos son normales
-        if ($result.status -eq 'ok' -or $result.status -eq 'error') { break }
-        if ($result.status -ne $lastStatus) {
-            $lastStatus = $result.status
-            Write-Host "  ...$($result.status)" -ForegroundColor DarkGray
-        }
-        $result = $null
-    }
-    if (-not $result) { throw "Timeout de $TimeoutSeconds s esperando el resultado (runId $($trig.runId))." }
-
-    $color = if ($result.status -eq 'ok') { 'Green' } else { 'Red' }
-    Write-Host "RESULT: $($result.status) $($result.message)" -ForegroundColor $color
+    # La misma espera que una publicación: el límite cuenta desde que corre, y la cola tiene el suyo. Contado desde el
+    # encolado, una actualización detrás de una publicación de 20 minutos daba «Timeout» y luego se aplicaba igual
+    # (30/11/2026). Los polls fallidos mientras el listener se reinicia al final no cortan la espera.
+    $result = Wait-RemoteResult -Url $ep.url -Headers $ep.headers -RunId $trig.runId -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds
     if ($result.status -ne 'ok') { return $result }
 
     # El listener acaba de reiniciarse con el código nuevo: darle unos segundos.

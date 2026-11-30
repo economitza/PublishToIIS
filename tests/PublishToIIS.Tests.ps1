@@ -1670,6 +1670,16 @@ Describe 'Órdenes de actualización del módulo (kind=update)' {
             }
         }
 
+        It 'Request-RemoteUpdate espera como una publicación: la cola no cuenta contra su límite' {
+            Mock -ModuleName PublishToIIS Invoke-RestMethod {
+                [pscustomobject]@{ runId = 'u1'; position = 2; kind = 'update'; current = [pscustomobject]@{ version = '0.4.7'; commit = 'abc' } }
+            }
+            Mock -ModuleName PublishToIIS Wait-RemoteResult { [pscustomobject]@{ status = 'error'; message = 'x' } }
+            $r = Request-RemoteUpdate -Url 'http://ep.test' -Token 't' -TimeoutSeconds 300 6>$null
+            $r.status | Should -Be 'error'
+            Should -Invoke -ModuleName PublishToIIS Wait-RemoteResult -Times 1 -ParameterFilter { $RunId -eq 'u1' -and $TimeoutSeconds -eq 300 }
+        }
+
         It 'Get-RemoteDeployVersion consulta /api/version con el token' {
             Mock -ModuleName PublishToIIS Invoke-RestMethod { [pscustomobject]@{ version = '0.5.0' } }
             (Get-RemoteDeployVersion -Url 'http://ep.test/' -Token 't').version | Should -Be '0.5.0'
