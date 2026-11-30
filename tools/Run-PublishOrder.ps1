@@ -32,8 +32,8 @@ $order = $null
 $restartEndpoint = $false
 
 function Write-Result {
-    param([string]$Status, [string]$Message)
-    [pscustomobject]@{
+    param([string]$Status, [string]$Message, [string]$Outcome)
+    $r = [ordered]@{
         status      = $Status
         message     = $Message
         kind        = if ($order -and $order.kind) { $order.kind } else { 'publish' }
@@ -48,7 +48,17 @@ function Write-Result {
         finishedAt  = (Get-Date).ToString('o')
         ranBy       = "$env:USERNAME@$env:COMPUTERNAME"
         logPath     = $logPath
-    } | ConvertTo-Json | Set-Content $resultPath -Encoding UTF8
+    }
+    # cancelled: la abortó Stop-DeployQueueItem (POST /api/cancel); el drenador lo pasa a su resultado.
+    if ($Outcome) { $r.outcome = $Outcome }
+    [pscustomobject]$r | ConvertTo-Json | Set-Content $resultPath -Encoding UTF8
+}
+
+function Get-CancelMark {
+    # Quién pidió abortar esta orden, si alguien lo pidió (marca cancel\<runId> de Stop-DeployQueueItem).
+    if (-not $order -or -not $order.runId) { return $null }
+    $marca = Join-Path $dataDir "cancel\$($order.runId)"
+    if (Test-Path $marca) { ([string](Get-Content $marca -Raw)).Trim() } else { $null }
 }
 
 function Get-RepoVersion {
@@ -65,6 +75,12 @@ try {
     Move-Item -Path $orderPath -Destination "$orderPath.consumed" -Force
     if ($Lane -eq 'dbrefresh' -and $order.kind -ne 'dbrefresh') {
         throw "La tarea de refresco solo ejecuta órdenes dbrefresh (llegó '$($order.kind)')."
+    }
+    # La orden en curso: la publicación mira en cada cambio de fase si la han cancelado (Start-PublishPhase).
+    $env:PUBLISHTOIIS_RUNID = [string]$order.runId
+    if ($Lane -eq 'publish') {
+        # Solo hay una publicación a la vez: una marca de cambio de versión al empezar es de una ejecución muerta.
+        Remove-Item (Join-Path $dataDir 'publish-swap.lock') -Force -ErrorAction SilentlyContinue
     }
 
     if ($order.kind -eq 'update') {
@@ -112,11 +128,21 @@ try {
     }
 }
 catch {
-    Write-Host "RESULT: ERROR - $($_.Exception.Message)"
-    Write-Result -Status 'error' -Message $_.Exception.Message
+    $cancelada = Get-CancelMark
+    if ($cancelada) {
+        # Abortada a propósito: la publicación se ha parado antes de cambiar la versión, así que el site sigue igual.
+        $quien = ($cancelada -split ' ')[0]
+        Write-Host "RESULT: CANCELLED - $($_.Exception.Message)"
+        Write-Result -Status 'error' -Outcome 'cancelled' -Message "Cancelada por ${quien}: se ha parado en «$($_.Exception.Message)». El site sigue con la versión que tenía."
+    }
+    else {
+        Write-Host "RESULT: ERROR - $($_.Exception.Message)"
+        Write-Result -Status 'error' -Message $_.Exception.Message
+    }
     exit 1
 }
 finally {
+    Remove-Item Env:PUBLISHTOIIS_RUNID -ErrorAction SilentlyContinue
     if ($restartEndpoint) {
         # Después de escribir el resultado: el listener es quien lo sirve a quien
         # espera fuera, y se queda sin servicio unos segundos. El drenador y esta

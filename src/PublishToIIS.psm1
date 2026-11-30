@@ -2035,8 +2035,10 @@ function Publish {
 
     $ErrorActionPreference = "Stop"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $swapLock = $null
 
     Write-Host "ENTER Publish function" -ForegroundColor Cyan
+    Start-PublishPhase -Name 'preparación'
 
     # Rutas, pool y aprovisionamiento no indicados: se toman de la config central.
     # Con las rutas explícitas (entorno ad hoc) un entorno desconocido no es error.
@@ -2160,6 +2162,7 @@ function Publish {
 
         if ($Kind -eq 'node') {
             if (-not $repoRoot) { throw "kind node: '$ProjectPath' no es una copia de trabajo git; se publica lo commiteado." }
+            Start-PublishPhase -Name 'git archive'
             Write-Host "git archive into releasing directory..." -ForegroundColor Yellow
             Export-NodeApp -RepoRoot $repoRoot -OutputDir $releasingDir
             Write-Host "git archive completed" -ForegroundColor Green
@@ -2181,6 +2184,7 @@ function Publish {
             # dotnet publish restaura los paquetes (PackageReference) de las fuentes NuGet
             # de la máquina: una privada (EconomitzaDB en el registro de GitLab) tiene que
             # estar dada de alta en un NuGet.Config que vea quien ejecuta la tarea.
+            Start-PublishPhase -Name 'dotnet publish'
             Write-Host "Running dotnet publish into releasing directory..." -ForegroundColor Yellow
             $erroresBuild = New-Object System.Collections.Generic.List[string]
             & $dotnet publish $projectToBuild -c $Configuration -o $releasingDir --nologo -v minimal @extraProps |
@@ -2206,9 +2210,11 @@ function Publish {
         }
         else {
             Write-Host "Running MSBuild publish into releasing directory..." -ForegroundColor Yellow
+            Start-PublishPhase -Name 'nuget restore'
             Restore-NuGetPackages -ProjectFile $projectToBuild
             Clear-PriorBuildWrites -ProjectFile $projectToBuild
 
+            Start-PublishPhase -Name 'msbuild'
             $erroresBuild = New-Object System.Collections.Generic.List[string]
             & $msbuild $projectToBuild `
                 /p:Configuration=$Configuration `
@@ -2224,6 +2230,7 @@ function Publish {
             }
 
             Write-Host "MSBuild publish completed" -ForegroundColor Green
+            Start-PublishPhase -Name 'configuración del site'
 
             # web.config: por defecto se preserva el de producción; con -OverrideWebconfig
             # se publica el del repo y el de producción queda como web.config.previous.
@@ -2283,6 +2290,7 @@ function Publish {
         }
 
         # Sello de versión del despliegue: viaja dentro de releasing/ y por tanto con el swap
+        Start-PublishPhase -Name 'sello y manifiesto'
         $deployInfoEnv = if ($Environment) { $Environment } else { $siteName }
         $deployInfo = New-DeployInfo -ProjectPath $ProjectPath -OutputDir $releasingDir -Environment $deployInfoEnv -RequestedBy $RequestedBy
         if ($deployInfo.commit) {
@@ -2291,6 +2299,16 @@ function Publish {
         # Lo publicado, fichero a fichero: Test-RemoteSiteManifest lo compara después con el site vivo.
         try { Write-Host "deploy-manifest.json stamped: $(New-DeployManifest -Dir $releasingDir) ficheros" -ForegroundColor Green }
         catch { Write-Warning "deploy-manifest.json no se ha podido sellar: $($_.Exception.Message)" }
+
+        # Último punto en el que se atiende una cancelación: desde aquí hasta arrancar el pool, el cambio de versión
+        # no se corta (Stop-DeployQueueItem lo respeta mientras exista publish-swap.lock).
+        Start-PublishPhase -Name 'cambio de versión'
+        $swapLock = Get-DeploySwapLockPath
+        try {
+            New-Item -ItemType Directory -Path (Split-Path $swapLock -Parent) -Force | Out-Null
+            "$env:PUBLISHTOIIS_RUNID $((Get-Date).ToString('o'))" | Set-Content $swapLock -Encoding UTF8
+        }
+        catch { Write-Warning "No se ha podido marcar el cambio de versión ($swapLock): $($_.Exception.Message)" }
 
         # Si había un previous viejo, eliminarlo antes del swap
         if (Test-Path $previousDir) {
@@ -2389,13 +2407,17 @@ function Publish {
             }
         }
 
+        if ($swapLock) { Remove-Item $swapLock -Force -ErrorAction SilentlyContinue }
+
         if ($swapCompleted -and -not $KeepPrevious) {
             if (Test-Path $previousDir) {
+                Start-PublishPhase -Name 'limpieza' -NoCancelCheck
                 Write-Host "Removing previous directory..." -ForegroundColor Yellow
                 Remove-Item $previousDir -Recurse -Force
             }
         }
 
+        Start-PublishPhase -Name 'fin'
         $sw.Stop()
         Write-Host ("Total execution time: {0:hh\:mm\:ss\.fff}" -f $sw.Elapsed) -ForegroundColor Cyan
     }
@@ -2523,7 +2545,9 @@ function Invoke-DeployOrder {
         return $plan
     }
 
+    Start-PublishPhase -Name 'checkout'
     Write-Host "Checkout de '$Branch' en $repo..." -ForegroundColor Yellow
+    Remove-StaleGitIndexLock -Repo $repo
     # La tarea programada corre -NonInteractive con stdin nulo: un prompt de git
     # (host key SSH, credenciales, passphrase) se quedaría colgado para siempre y
     # sin rastro. Se fuerza modo batch para que falle con error visible; el host
@@ -3176,8 +3200,10 @@ function Wait-DeployQueueItem {
         }
         if ($estado -in @('ok', 'error')) {
             if (-not $Quiet) { $pos = Write-PublishLogTail -Path $logPath -Position $pos -Stamp ([ref]$stamp) }
-            $color = if ($estado -eq 'ok') { 'Green' } else { 'Red' }
-            Write-Host "RESULT: $estado $($r.message)" -ForegroundColor $color
+            # Sustituida o cancelada no es un fallo: amarillo y con su nombre.
+            $color = if ($estado -eq 'ok') { 'Green' } elseif ($r.outcome) { 'Yellow' } else { 'Red' }
+            $etiqueta = if ($r.outcome) { [string]$r.outcome } else { $estado }
+            Write-Host "RESULT: $etiqueta $($r.message)" -ForegroundColor $color
             return $r
         }
         $anterior = $estado
@@ -3760,6 +3786,9 @@ function Request-PublishQueued {
 
     $cola = if ($item.position -gt 1) { " (posición $($item.position) en la cola)" } else { '' }
     Write-Host "Orden encolada (runId $($item.runId))$cola" -ForegroundColor Gray
+    if (@($item.superseded).Count) {
+        Write-Host "Sustituye a la que esperaba para '$Environment': $(@($item.superseded) -join ', ')" -ForegroundColor Yellow
+    }
     Write-Host "Despertando al drenador '$DrainerTaskName'..." -ForegroundColor Yellow
     Start-PublishTask -TaskName $DrainerTaskName -DataDir $dir
 
@@ -4295,10 +4324,13 @@ function Add-DeployQueueItem {
         timestamp ordenable, de modo que el orden lexicográfico ES el orden de
         llegada. El drenador (Invoke-DeployQueueDrain) las procesa de una en una.
         Valida entorno (lista blanca) y rama con las mismas reglas del resto del
-        flujo antes de encolar nada.
+        flujo antes de encolar nada. Una publicación con -Execute sustituye a las
+        que esperan turno para el mismo entorno (su resultado queda con outcome
+        superseded); la que ya corre sigue.
 
     .OUTPUTS
-        PSCustomObject con `runId`, `position` (1 = primera de la cola) y `path`.
+        PSCustomObject con `runId`, `position` (1 = primera de la cola), `path` y
+        `superseded` (los runId que ha sustituido).
     #>
     [CmdletBinding()]
     param(
@@ -4379,35 +4411,55 @@ function Add-DeployQueueItem {
 
     $qdir = (Get-Lane -Lane $Lane -DataDir $DataDir).queue
     if (-not (Test-Path $qdir)) { New-Item -ItemType Directory -Path $qdir -Force | Out-Null }
-    $ahead = @(Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
 
-    # Orden FIFO por contador persistente, no por reloj: la resolución de
-    # DateTime en Windows (~15 ms) haría colisionar dos altas seguidas y el
-    # tiebreak por runId (aleatorio) romperia el orden de llegada. El contador es
-    # monótono; el listener atiende las peticiones en serie, asi que no compiten.
-    $seqFile = Join-Path $qdir '.seq'
-    $seq = 0
-    if (Test-Path $seqFile) { [void][int]::TryParse((Get-Content $seqFile -Raw).Trim(), [ref]$seq) }
-    $seq++
-    Set-Content $seqFile -Value $seq -Encoding Ascii
-    # El prefijo cero-rellenado ordena lexicográficamente igual que numéricamente.
-    $file = Join-Path $qdir ('{0:000000000000}-{1}.json' -f $seq, $RunId)
-    $item = [ordered]@{
-        kind              = $Kind
-        lane              = $Lane
-        environment       = [string]$Environment
-        branch            = [string]$Branch
-        execute           = [bool]$Execute
-        overrideWebconfig = [bool]$OverrideWebconfig
-        runId             = $RunId
-        queuedAt          = (Get-Date).ToString('o')
-        requestedBy       = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+    Use-DeployQueueLock -Queue $qdir {
+        # Una publicación de verdad sustituye a las que esperan para el mismo entorno: lleva lo último, y publicar
+        # también las anteriores solo alarga la cola (el 30/11/2026 una rama ya integrada en next ocupó media hora el
+        # 76 delante de la publicación de next en el mismo entorno). La que ya corre no se toca; un dry-run no
+        # sustituye a nada.
+        $sustituidas = @()
+        if ($Kind -eq 'publish' -and $Execute) {
+            $sustituidas = @(Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+                try { $o = Get-Content $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return }
+                $k = if ($o.kind) { [string]$o.kind } else { 'publish' }
+                if ($k -ne 'publish' -or [string]$o.environment -ne [string]$Environment) { return }
+                if (Test-DeployRunning -RunId ([string]$o.runId) -DataDir $DataDir) { return }
+                Remove-Item $_.FullName -Force
+                Write-DeployOutcome -Order $o -Outcome superseded -DataDir $DataDir -Extra @{ supersededBy = $RunId } `
+                    -Message ("Sustituida por la publicación de '{0}' en {1} encolada después (runId {2}): esta no se ha publicado." -f $Branch, $Environment, $RunId)
+                [string]$o.runId
+            })
+        }
+        $ahead = @(Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+
+        # Orden FIFO por contador persistente, no por reloj: la resolución de
+        # DateTime en Windows (~15 ms) haría colisionar dos altas seguidas y el
+        # tiebreak por runId (aleatorio) romperia el orden de llegada. El contador es
+        # monótono, y el candado de la cola evita que dos altas lo lean a la vez.
+        $seqFile = Join-Path $qdir '.seq'
+        $seq = 0
+        if (Test-Path $seqFile) { [void][int]::TryParse((Get-Content $seqFile -Raw).Trim(), [ref]$seq) }
+        $seq++
+        Set-Content $seqFile -Value $seq -Encoding Ascii
+        # El prefijo cero-rellenado ordena lexicográficamente igual que numéricamente.
+        $file = Join-Path $qdir ('{0:000000000000}-{1}.json' -f $seq, $RunId)
+        $item = [ordered]@{
+            kind              = $Kind
+            lane              = $Lane
+            environment       = [string]$Environment
+            branch            = [string]$Branch
+            execute           = [bool]$Execute
+            overrideWebconfig = [bool]$OverrideWebconfig
+            runId             = $RunId
+            queuedAt          = (Get-Date).ToString('o')
+            requestedBy       = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+        }
+        if ($envDef) { $item.environmentDef = $envDef }
+        if ($refresh) { $item.testEmail = $refresh.testEmail; $item.tables = $refresh.tables }
+        [pscustomobject]$item | ConvertTo-Json -Compress -Depth 6 | Set-Content $file -Encoding UTF8
+
+        [pscustomobject]@{ runId = $RunId; position = $ahead + 1; path = $file; lane = $Lane; superseded = $sustituidas }
     }
-    if ($envDef) { $item.environmentDef = $envDef }
-    if ($refresh) { $item.testEmail = $refresh.testEmail; $item.tables = $refresh.tables }
-    [pscustomobject]$item | ConvertTo-Json -Compress -Depth 6 | Set-Content $file -Encoding UTF8
-
-    [pscustomobject]@{ runId = $RunId; position = $ahead + 1; path = $file; lane = $Lane }
 }
 
 function Get-DeployQueue {
@@ -4463,6 +4515,221 @@ function Get-DeployResult {
     $null
 }
 
+# --- Sustituir, cancelar y vaciar la cola --------------------------------------------------------------------------
+# Una orden que no llega a correr (sustituida por otra del mismo entorno o cancelada) termina con status 'error' y
+# un campo outcome que dice por qué: así los clientes que solo conocen ok/error dejan de esperar, y los nuevos la
+# distinguen de un fallo. Una publicación en marcha se aborta parando los procesos que lanzó (MSBuild, git,
+# nuget...), nunca la tarea: la publicación falla en lo que hacía o se para en el siguiente cambio de fase
+# (Start-PublishPhase), con el site intacto porque construye en <site>_releasing. Durante el cambio de versión del
+# site (publish-swap.lock) no se corta.
+
+function Use-DeployQueueLock {
+    # Encolar, sustituir, cancelar y que el drenador coja la siguiente orden se excluyen: lo hacen procesos distintos
+    # (el listener y el drenador) sobre la misma carpeta. Candado de fichero, que vale para cualquier cuenta con
+    # escritura en la cola; un mutex con nombre depende de quién lo crea.
+    param([Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)][scriptblock]$Script, [int]$TimeoutSeconds = 30)
+    if (-not (Test-Path $Queue)) { New-Item -ItemType Directory -Path $Queue -Force | Out-Null }
+    $lockPath = Join-Path $Queue '.lock'
+    $limite = (Get-Date).AddSeconds($TimeoutSeconds)
+    $fs = $null
+    while (-not $fs) {
+        try { $fs = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+        catch [IO.IOException] {
+            if ((Get-Date) -gt $limite) { throw "La cola $Queue lleva más de $TimeoutSeconds s bloqueada ($lockPath)." }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    try { & $Script } finally { $fs.Dispose() }
+}
+
+function Get-DeployCancelPath {
+    # La marca que pide abortar una orden en marcha; la publicación la mira en cada cambio de fase.
+    param([Parameter(Mandatory)][string]$RunId, [string]$DataDir)
+    Join-Path (Get-PublishDataDir -DataDir $DataDir) "cancel\$RunId"
+}
+
+function Get-DeploySwapLockPath {
+    # Existe mientras una publicación cambia la versión del site (pool parado, carpetas a medio cambiar).
+    param([string]$DataDir)
+    Join-Path (Get-PublishDataDir -DataDir $DataDir) 'publish-swap.lock'
+}
+
+function Test-DeployRunIdFormat {
+    # Un runId es un GUID: con cualquier otra cosa no se busca nada en la cola (sería un comodín en el nombre).
+    param([string]$RunId)
+    $RunId -match '^[0-9a-fA-F-]{8,64}$'
+}
+
+function Write-DeployOutcome {
+    # Resultado de una orden que no ha llegado a ejecutarse, sustituida o cancelada en cola.
+    param(
+        [Parameter(Mandatory)]$Order,
+        [Parameter(Mandatory)][ValidateSet('superseded', 'cancelled')][string]$Outcome,
+        [Parameter(Mandatory)][string]$Message,
+        [string]$DataDir,
+        [hashtable]$Extra = @{}
+    )
+    $rdir = Join-Path (Get-PublishDataDir -DataDir $DataDir) 'results'
+    if (-not (Test-Path $rdir)) { New-Item -ItemType Directory -Path $rdir -Force | Out-Null }
+    $r = [ordered]@{
+        status = 'error'; outcome = $Outcome; message = $Message; runId = [string]$Order.runId
+        kind = $(if ($Order.kind) { [string]$Order.kind } else { 'publish' })
+        environment = [string]$Order.environment; branch = [string]$Order.branch
+        requestedBy = [string]$Order.requestedBy; execute = [bool]$Order.execute; finishedAt = (Get-Date).ToString('o')
+    }
+    foreach ($k in $Extra.Keys) { $r[$k] = $Extra[$k] }
+    [pscustomobject]$r | ConvertTo-Json | Set-Content (Join-Path $rdir ($Order.runId + '.json')) -Encoding UTF8
+}
+
+function Test-DeployRunning {
+    # ¿El drenador ya ha cogido esta orden? Lo dice su resultado, que escribe al empezar.
+    param([Parameter(Mandatory)][string]$RunId, [string]$DataDir)
+    $f = Join-Path (Get-PublishDataDir -DataDir $DataDir) "results\$RunId.json"
+    if (-not (Test-Path $f)) { return $false }
+    try { ([string](Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json).status) -eq 'running' } catch { $false }
+}
+
+function Stop-PublishOrderChildren {
+    # Para los procesos que cuelgan de la tarea que ejecuta la orden del carril (Run-PublishOrder.ps1): MSBuild,
+    # git, nuget, robocopy, dotnet... De las hojas a la raíz y sin tocar la tarea, que sigue viva para escribir su
+    # resultado, ni su conhost, sin el que se quedaría sin consola. Devuelve lo parado.
+    param([ValidateSet('publish', 'dbrefresh')][string]$Lane = 'publish')
+    $todos = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $raices = @($todos | Where-Object {
+        $_.CommandLine -like '*Run-PublishOrder.ps1*' -and (($_.CommandLine -match '-Lane\s+dbrefresh') -eq ($Lane -eq 'dbrefresh'))
+    })
+    $padres = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($r in $raices) { [void]$padres.Add([int]$r.ProcessId) }
+    $hijos = [System.Collections.Generic.List[object]]::new()
+    $nuevos = $true
+    while ($nuevos) {
+        $nuevos = $false
+        foreach ($p in $todos) {
+            if ($padres.Contains([int]$p.ParentProcessId) -and -not $padres.Contains([int]$p.ProcessId) -and $p.Name -ne 'conhost.exe') {
+                [void]$padres.Add([int]$p.ProcessId)
+                $hijos.Add($p)
+                $nuevos = $true
+            }
+        }
+    }
+    for ($i = $hijos.Count - 1; $i -ge 0; $i--) {
+        $p = $hijos[$i]
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; "$($p.Name) ($($p.ProcessId))" } catch { }
+    }
+}
+
+function Stop-RunningDeploy {
+    # Aborta la orden que está corriendo: marca y procesos hijos parados. No en pleno cambio de versión del site, ni
+    # un refresco de BD (dejaría la base de datos a medias).
+    param([Parameter(Mandatory)][string]$RunId, [string]$Lane = 'publish', [string]$RequestedBy, [string]$DataDir)
+    if ($Lane -eq 'dbrefresh') {
+        return [pscustomobject]@{ runId = $RunId; state = 'refused'; message = 'Un refresco de BD en marcha no se corta: dejaría la base de datos a medias.' }
+    }
+    if (Test-Path (Get-DeploySwapLockPath -DataDir $DataDir)) {
+        return [pscustomobject]@{ runId = $RunId; state = 'swapping'; message = 'Está cambiando la versión del site: ahí no se corta, que lo dejaría a medias. Termina en segundos.' }
+    }
+    $marca = Get-DeployCancelPath -RunId $RunId -DataDir $DataDir
+    New-Item -ItemType Directory -Path (Split-Path $marca -Parent) -Force | Out-Null
+    "$RequestedBy $((Get-Date).ToString('o'))" | Set-Content $marca -Encoding UTF8
+    $parados = @(Stop-PublishOrderChildren -Lane $Lane)
+    [pscustomobject]@{
+        runId = $RunId; state = 'cancelling'; stopped = $parados
+        message = "Cancelación pedida por ${RequestedBy}: $($parados.Count) procesos de la publicación parados; se detiene en la fase en curso y el site sigue con su versión."
+    }
+}
+
+function Stop-DeployQueueItem {
+    <#
+    .SYNOPSIS
+        Cancela una orden por runId: si espera en la cola, la quita; si está en marcha, la aborta.
+
+    .DESCRIPTION
+        En cola: sale de la cola y su resultado queda cancelado (status error, outcome cancelled), así quien la
+        espera deja de esperar. En marcha: deja la marca cancel\<runId> y para los procesos que lanzó la publicación;
+        la publicación se detiene en la fase en curso con el site intacto (construye en <site>_releasing). No se
+        aborta durante el cambio de versión del site ni un refresco de BD.
+
+    .OUTPUTS
+        runId, state (cancelled | cancelling | swapping | refused | finished | unknown) y message.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RunId, [string]$RequestedBy, [string]$DataDir)
+    if (-not (Test-DeployRunIdFormat $RunId)) { throw "runId con formato inválido: '$RunId'." }
+    $dir = Get-PublishDataDir -DataDir $DataDir
+    $quien = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+    foreach ($lane in 'publish', 'dbrefresh') {
+        $qdir = (Get-Lane -Lane $lane -DataDir $dir).queue
+        if (-not (Test-Path $qdir)) { continue }
+        $estado = Use-DeployQueueLock -Queue $qdir {
+            $f = Get-ChildItem $qdir -Filter "*-$RunId.json" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $f) { return $null }
+            if (Test-DeployRunning -RunId $RunId -DataDir $dir) { return 'running' }
+            $o = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            Remove-Item $f.FullName -Force
+            Write-DeployOutcome -Order $o -Outcome cancelled -DataDir $dir -Message "Cancelada en cola por ${quien}: no se ha ejecutado."
+            'cancelled'
+        }
+        if ($estado -eq 'cancelled') {
+            return [pscustomobject]@{ runId = $RunId; state = 'cancelled'; message = "Cancelada en cola por ${quien}." }
+        }
+        if ($estado -eq 'running') { return Stop-RunningDeploy -RunId $RunId -Lane $lane -RequestedBy $quien -DataDir $dir }
+    }
+    $r = Get-DeployResult -RunId $RunId -DataDir $dir
+    if ($r) { return [pscustomobject]@{ runId = $RunId; state = 'finished'; message = "Ya había terminado: $($r.status) $($r.message)" } }
+    [pscustomobject]@{ runId = $RunId; state = 'unknown'; message = "runId desconocido: '$RunId'." }
+}
+
+function Clear-DeployQueue {
+    <#
+    .SYNOPSIS
+        Vacía la cola: cancela todo lo que espera en los dos carriles y, con -IncludeRunning, aborta lo que corre.
+    #>
+    [CmdletBinding()]
+    param([switch]$IncludeRunning, [string]$RequestedBy, [string]$DataDir)
+    $dir = Get-PublishDataDir -DataDir $DataDir
+    $quien = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+    $resultados = foreach ($q in @(Get-DeployQueue -DataDir $dir)) {
+        if (-not $IncludeRunning -and (Test-DeployRunning -RunId $q.runId -DataDir $dir)) {
+            [pscustomobject]@{ runId = $q.runId; state = 'running'; message = 'En marcha: se deja terminar (-IncludeRunning para abortarla).' }
+            continue
+        }
+        Stop-DeployQueueItem -RunId $q.runId -RequestedBy $quien -DataDir $dir
+    }
+    [pscustomobject]@{ results = @($resultados) }
+}
+
+function Start-PublishPhase {
+    # Marca el comienzo de una fase de la publicación: escribe cuánto ha durado la anterior (el transcript dice así
+    # dónde se va el tiempo) y, si la orden en curso tiene la marca de cancelación, para aquí. 'fin' cierra la última.
+    # La orden en curso la dice PUBLISHTOIIS_RUNID, que pone Run-PublishOrder: fuera de una orden no se mira nada.
+    # -NoCancelCheck para las fases que ya no se pueden dejar a medias (la limpieza del finally).
+    param([Parameter(Mandatory)][string]$Name, [string]$DataDir, [switch]$NoCancelCheck)
+    $ahora = Get-Date
+    if ($script:PublishPhase) {
+        Write-Host ("[fase] {0}: {1:mm\:ss}" -f $script:PublishPhase.Name, ($ahora - $script:PublishPhase.Start)) -ForegroundColor DarkCyan
+    }
+    $script:PublishPhase = if ($Name -eq 'fin') { $null } else { @{ Name = $Name; Start = $ahora } }
+    $runId = $env:PUBLISHTOIIS_RUNID
+    if ($Name -ne 'fin' -and -not $NoCancelCheck -and $runId -and (Test-Path (Get-DeployCancelPath -RunId $runId -DataDir $DataDir))) {
+        $script:PublishPhase = $null
+        throw "Cancelada antes de la fase '$Name'."
+    }
+}
+
+function Remove-StaleGitIndexLock {
+    # Una orden abortada a mitad de un git deja .git\index.lock, y el siguiente checkout fallaría con «Another git
+    # process seems to be running». Sin ningún git en marcha, ese candado es de una ejecución muerta y se quita.
+    param([Parameter(Mandatory)][string]$Repo)
+    $gitDir = $null
+    try { $gitDir = (& git -C $Repo rev-parse --absolute-git-dir 2>$null) } catch { return }
+    if (-not $gitDir) { return }
+    $lock = Join-Path ([string]$gitDir).Trim() 'index.lock'
+    if (-not (Test-Path $lock)) { return }
+    if (Get-Process -Name git -ErrorAction SilentlyContinue) { return }
+    Remove-Item $lock -Force
+    Write-Host "Quitado $lock, que había dejado una ejecución anterior." -ForegroundColor Yellow
+}
+
 function Wait-ScheduledTaskIdle {
     # Espera a que una tarea programada no esté en marcha. Sin tarea (máquina de
     # desarrollo, tests) no hay nada que esperar.
@@ -4512,29 +4779,40 @@ function Invoke-DeployQueueDrain {
 
     $processed = 0
     while ($true) {
-        $next = Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue |
-            Sort-Object Name | Select-Object -First 1
-        if (-not $next) { break }
-
-        try { $order = Get-Content $next.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
-        catch {
-            Move-Item $next.FullName "$($next.FullName).bad" -Force -ErrorAction SilentlyContinue
-            continue
-        }
-
         # La tarea deja su resultado ANTES de terminar (tras un update aún reinicia
         # el listener): si se la dispara en ese hueco, schtasks la ignora por estar
         # en marcha, la orden nunca se consume y aquí se espera hasta el timeout.
-        Wait-ScheduledTaskIdle -TaskName $TaskName
+        if (Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue | Select-Object -First 1) {
+            Wait-ScheduledTaskIdle -TaskName $TaskName
+        }
+
+        # Coger la siguiente y marcarla en marcha va bajo el candado de la cola: una orden que se sustituye o se
+        # cancela en ese momento, o sale antes de que se coja, o ya consta como en marcha y se aborta como tal.
+        $cogida = Use-DeployQueueLock -Queue $qdir {
+            $next = Get-ChildItem $qdir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+                Sort-Object Name | Select-Object -First 1
+            if (-not $next) { return $null }
+            try { $order = Get-Content $next.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
+            catch {
+                Move-Item $next.FullName "$($next.FullName).bad" -Force -ErrorAction SilentlyContinue
+                return 'ilegible'
+            }
+            $kind = if ($order.kind) { [string]$order.kind } else { 'publish' }
+            [pscustomobject]@{
+                status = 'running'; runId = $order.runId; kind = $kind
+                environment = $order.environment; branch = $order.branch
+                requestedBy = [string]$order.requestedBy; startedAt = (Get-Date).ToString('o')
+            } | ConvertTo-Json | Set-Content (Join-Path $rdir ($order.runId + '.json')) -Encoding UTF8
+            [pscustomobject]@{ next = $next; order = $order }
+        }
+        if (-not $cogida) { break }
+        if ($cogida -eq 'ilegible') { continue }
+        $next = $cogida.next
+        $order = $cogida.order
 
         $resultFile = Join-Path $rdir ($order.runId + '.json')
         $requestedBy = [string]$order.requestedBy
         $kind = if ($order.kind) { [string]$order.kind } else { 'publish' }
-        [pscustomobject]@{
-            status = 'running'; runId = $order.runId; kind = $kind
-            environment = $order.environment; branch = $order.branch
-            requestedBy = $requestedBy; startedAt = (Get-Date).ToString('o')
-        } | ConvertTo-Json | Set-Content $resultFile -Encoding UTF8
 
         $envFileTmp = $null
         try {
@@ -4568,11 +4846,14 @@ function Invoke-DeployQueueDrain {
                     -Execute:([bool]$order.execute) -OverrideWebconfig:([bool]$order.overrideWebconfig) `
                     -RequestedBy $requestedBy -TaskName $TaskName -TimeoutSeconds $TimeoutSeconds -Quiet
             }
-            $final = [pscustomobject]@{
+            $final = [ordered]@{
                 status = $res.status; message = $res.message; runId = $order.runId; kind = $kind
                 environment = $order.environment; branch = $order.branch; requestedBy = $requestedBy
                 execute = [bool]$order.execute; finishedAt = (Get-Date).ToString('o')
             }
+            # cancelled: la orden se abortó en marcha (Stop-DeployQueueItem); la tarea lo dice en su resultado.
+            if ($res.outcome) { $final.outcome = [string]$res.outcome }
+            $final = [pscustomobject]$final
         }
         catch {
             $final = [pscustomobject]@{
@@ -4584,6 +4865,7 @@ function Invoke-DeployQueueDrain {
         if ($envFileTmp) { Remove-Item $envFileTmp -Force -ErrorAction SilentlyContinue }
         $final | ConvertTo-Json | Set-Content $resultFile -Encoding UTF8
         Remove-Item $next.FullName -Force -ErrorAction SilentlyContinue
+        Remove-Item (Get-DeployCancelPath -RunId ([string]$order.runId) -DataDir $dir) -Force -ErrorAction SilentlyContinue
 
         $processed++
         if ($MaxItems -gt 0 -and $processed -ge $MaxItems) { break }
@@ -4856,8 +5138,10 @@ function Invoke-DeployEndpointRequest {
         POST /api/dbrefresh {environment, testEmail, tables, execute} → 202 con
         runId; encola el refresco de la BD del entorno desde la réplica, con
         sanitización (Invoke-DbRefreshOrder) · GET /api/version (versión, commit y rama del código que sirve el endpoint) ·
-        GET /api/result?runId=... (queued / running / ok / error) · GET /api/queue
-        (cola pendiente) · GET /api/log (cola del transcript de la publicación en curso) ·
+        GET /api/result?runId=... (queued / running / ok / error, con outcome superseded o
+        cancelled si no llegó a publicarse) · GET /api/queue (cola pendiente) · POST /api/cancel
+        {runId} (quita de la cola o aborta la que corre) o {all, includeRunning} (vacía la cola) ·
+        GET /api/log (cola del transcript de la publicación en curso) ·
         GET /api/config?environment= (configuración del site con los secretos tapados) ·
         GET /api/files?environment=[&path=][&hash=0][&all=1] (ficheros con tamaño y sha256) ·
         GET /api/file?environment=&path= (un fichero; la configuración, con los secretos tapados).
@@ -5061,8 +5345,33 @@ function Invoke-DeployEndpointRequest {
             status = 'queued'; runId = $item.runId; position = $item.position
             environment = [string]$req.environment; branch = [string]$req.branch
             execute = $execute; overrideWebconfig = $override
+            superseded = @($item.superseded)
             result = "/api/result?runId=$($item.runId)"
         } }
+    }
+
+    if ($Method -eq 'POST' -and $Path -eq '/api/cancel') {
+        # {"runId": "..."}: cancela esa orden (en cola, la quita; en marcha, la aborta). {"all": true}: vacía la cola;
+        # con "includeRunning": true aborta también la que corre. Solo booleanos JSON de verdad, como execute.
+        $req = $null
+        if ($Body) {
+            try { $req = $Body | ConvertFrom-Json }
+            catch { return [pscustomobject]@{ status = 400; body = @{ error = 'Cuerpo JSON inválido.' } } }
+        }
+        $requestedBy = (([string]$req.requestedBy) -replace '[^\p{L}\p{N}_.@\\\- ]', '').Trim()
+        if ($requestedBy.Length -gt 128) { $requestedBy = $requestedBy.Substring(0, 128) }
+        if (-not $requestedBy) { $requestedBy = 'endpoint' }
+        if (($req.all -is [bool]) -and $req.all) {
+            $todo = Clear-DeployQueue -IncludeRunning:(($req.includeRunning -is [bool]) -and $req.includeRunning) -RequestedBy $requestedBy -DataDir $dir
+            return [pscustomobject]@{ status = 200; body = $todo }
+        }
+        $runId = [string]$req.runId
+        if (-not (Test-DeployRunIdFormat $runId)) {
+            return [pscustomobject]@{ status = 400; body = @{ error = "Falta 'runId' (o 'all': true), o no tiene formato de runId." } }
+        }
+        $r = Stop-DeployQueueItem -RunId $runId -RequestedBy $requestedBy -DataDir $dir
+        $code = switch ($r.state) { 'unknown' { 404 } 'swapping' { 409 } 'refused' { 409 } default { 200 } }
+        return [pscustomobject]@{ status = $code; body = $r }
     }
 
     if ($Method -eq 'GET' -and $Path -eq '/api/result') {
@@ -5393,6 +5702,9 @@ function Request-RemotePublish {
     }
     $pos = if ($trig.position -gt 1) { " (posición $($trig.position) en la cola)" } else { '' }
     Write-Host "Orden encolada (runId $($trig.runId))$pos. La publicación corre en el servidor." -ForegroundColor Gray
+    if (@($trig.superseded | Where-Object { $_ }).Count) {
+        Write-Host "Sustituye a la que esperaba para '$Environment': $(@($trig.superseded) -join ', ')" -ForegroundColor Yellow
+    }
     if ($NoWait) { return $trig }
 
     Wait-RemoteResult -Url $Url -Headers $headers -RunId $trig.runId -TimeoutSeconds $TimeoutSeconds -QueueTimeoutSeconds $QueueTimeoutSeconds -PollSeconds $PollSeconds
@@ -5428,8 +5740,10 @@ function Wait-RemoteResult {
         }
         catch { continue } # un poll fallido (red, proxy reciclando) no aborta la espera
         if ($result.status -eq 'ok' -or $result.status -eq 'error') {
-            $color = if ($result.status -eq 'ok') { 'Green' } else { 'Red' }
-            Write-Host "RESULT: $($result.status) $($result.message)" -ForegroundColor $color
+            # Sustituida por otra del mismo entorno o cancelada: no es un fallo, amarillo y con su nombre.
+            $color = if ($result.status -eq 'ok') { 'Green' } elseif ($result.outcome) { 'Yellow' } else { 'Red' }
+            $etiqueta = if ($result.outcome) { [string]$result.outcome } else { $result.status }
+            Write-Host "RESULT: $etiqueta $($result.message)" -ForegroundColor $color
             return $result
         }
         # El límite de ejecución empieza la primera vez que se la ve corriendo
@@ -5441,6 +5755,75 @@ function Wait-RemoteResult {
             Write-Host "  ...$($result.status)$detalle" -ForegroundColor DarkGray
         }
     }
+}
+
+function Invoke-RemoteCancel {
+    # POST /api/cancel. Un 404 o un 409 (runId desconocido, cambio de versión en curso) traen su explicación en el
+    # cuerpo: se devuelve igual que un 200, con el aviso en pantalla.
+    param([Parameter(Mandatory)]$Endpoint, [Parameter(Mandatory)][hashtable]$Payload)
+    $json = $Payload | ConvertTo-Json -Compress
+    try {
+        Invoke-RestMethod -Method Post -Uri "$($Endpoint.url)/api/cancel" -Headers $Endpoint.headers `
+            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json))
+    }
+    catch {
+        $detalle = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        try { $r = $detalle | ConvertFrom-Json } catch { throw "El endpoint rechazó la cancelación: $detalle" }
+        if (-not $r.state) { throw "El endpoint rechazó la cancelación: $detalle" }
+        Write-Warning $r.message
+        $r
+    }
+}
+
+function Stop-RemotePublish {
+    <#
+    .SYNOPSIS
+        Cancela una orden de un servidor remoto por runId (POST /api/cancel): si espera en la cola, la quita; si
+        está en marcha, la aborta.
+
+    .DESCRIPTION
+        Una publicación en marcha se para en la fase en curso con el site intacto (construye en <site>_releasing).
+        No se aborta durante el cambio de versión del site (state swapping, 409) ni un refresco de BD (refused).
+        Quien esperaba esa orden recibe status error con outcome cancelled.
+
+    .EXAMPLE
+        Stop-RemotePublish -Server deployments-76 -RunId 3d7d5c52-b9d9-45da-a58e-17c718066c9e
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Server,
+        [string]$Url,
+        [string]$Token,
+        [Parameter(Mandatory)][string]$RunId,
+        [string]$RequestedBy
+    )
+    $ep = Resolve-RemoteEndpoint -Server $Server -Url $Url -Token $Token
+    $quien = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+    Invoke-RemoteCancel -Endpoint $ep -Payload @{ runId = $RunId; requestedBy = $quien }
+}
+
+function Clear-RemoteQueue {
+    <#
+    .SYNOPSIS
+        Vacía la cola de un servidor remoto (POST /api/cancel con all): cancela todo lo que espera y, con
+        -IncludeRunning, aborta también lo que corre.
+
+    .EXAMPLE
+        Clear-RemoteQueue -Server deployments-76
+        Clear-RemoteQueue -Server deployments-76 -IncludeRunning
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Server,
+        [string]$Url,
+        [string]$Token,
+        [switch]$IncludeRunning,
+        [string]$RequestedBy
+    )
+    $ep = Resolve-RemoteEndpoint -Server $Server -Url $Url -Token $Token
+    $quien = if ($RequestedBy) { $RequestedBy } else { Get-RequesterIdentity }
+    $r = Invoke-RemoteCancel -Endpoint $ep -Payload @{ all = $true; includeRunning = [bool]$IncludeRunning; requestedBy = $quien }
+    @($r.results)
 }
 
 function Request-RemoteDbRefresh {
@@ -6942,4 +7325,4 @@ function Undo-Hotfix {
 
 Set-Alias -Name Publish-Update -Value Update-PublishToIIS
 
-Export-ModuleMember -Function Publish, Grant-RuntimeFolderWrite, Invoke-HotfixBuild, Get-HotfixBinDelta, Test-SameFileContent, Invoke-Hotfix, Undo-Hotfix, Get-HotfixTarget, Invoke-SiteWarmup, Update-DeployInfoHotfix, Restore-HotfixFiles, Test-HotfixWritable, Get-SiteDeployInfo, Resolve-HotfixPlan, Get-HotfixDelta, Get-MSBuild, Get-NuGetExe, Restore-NuGetPackages, Get-PublishConfig, Update-PublishToIIS, Protect-ProductionWebConfig, New-DeployInfo, Invoke-DeployOrder, Read-PublishOrder, Write-PublishOrder, Read-AdHocEnvironment, Wait-PublishResult, Request-Publish, Get-PublishToIISRepo, Register-PublishTask, New-DeployEndpointToken, Get-DeployEndpointToken, Invoke-DeployEndpointRequest, Start-DeployEndpoint, Request-RemotePublish, Add-DeployQueueItem, Get-DeployQueue, Get-DeployResult, Invoke-DeployQueueDrain, Register-DeployEndpoint, Test-DeployEndpoint, Register-DeployProxySite, Set-DeployToken, Get-DeployToken, Get-DeployServerUrl, Register-Dashboard, Initialize-IisSite, Set-ConnectionStringCatalog, Write-UpdateOrder, Request-ModuleUpdate, Get-PublishToIISVersionInfo, Get-RemoteDeployVersion, Get-RemoteSiteConfig, Get-RemoteSiteFiles, Get-RemoteSiteFile, Test-RemoteSiteManifest, New-DeployManifest, Get-SiteFileManifest, Request-RemoteUpdate, Write-RecycleOrder, Invoke-RecycleOrder, Request-Recycle, Request-RemoteRecycle, Resolve-DbRefreshPlan, Invoke-DbRefreshOrder, Write-DbRefreshOrder, Request-DbRefresh, Request-RemoteDbRefresh, Get-Lane, Get-DbRefreshLock, New-DbRefreshSnapshot, Start-DbRefreshDryRun, Get-DbRefreshDryRunLogPath, Get-XdtAssemblyPath, Get-WebConfigPatch, Invoke-EnvironmentWebConfigPatch, Invoke-WebConfigPatch, Set-PublishSecret, Get-PublishSecretNames, Set-RemotePublishSecret, Get-RemotePublishSecretNames -Alias Publish-Update
+Export-ModuleMember -Function Publish, Grant-RuntimeFolderWrite, Invoke-HotfixBuild, Get-HotfixBinDelta, Test-SameFileContent, Invoke-Hotfix, Undo-Hotfix, Get-HotfixTarget, Invoke-SiteWarmup, Update-DeployInfoHotfix, Restore-HotfixFiles, Test-HotfixWritable, Get-SiteDeployInfo, Resolve-HotfixPlan, Get-HotfixDelta, Get-MSBuild, Get-NuGetExe, Restore-NuGetPackages, Get-PublishConfig, Update-PublishToIIS, Protect-ProductionWebConfig, New-DeployInfo, Invoke-DeployOrder, Read-PublishOrder, Write-PublishOrder, Read-AdHocEnvironment, Wait-PublishResult, Request-Publish, Get-PublishToIISRepo, Register-PublishTask, New-DeployEndpointToken, Get-DeployEndpointToken, Invoke-DeployEndpointRequest, Start-DeployEndpoint, Request-RemotePublish, Add-DeployQueueItem, Get-DeployQueue, Get-DeployResult, Invoke-DeployQueueDrain, Register-DeployEndpoint, Test-DeployEndpoint, Register-DeployProxySite, Set-DeployToken, Get-DeployToken, Get-DeployServerUrl, Register-Dashboard, Initialize-IisSite, Set-ConnectionStringCatalog, Write-UpdateOrder, Request-ModuleUpdate, Get-PublishToIISVersionInfo, Get-RemoteDeployVersion, Get-RemoteSiteConfig, Get-RemoteSiteFiles, Get-RemoteSiteFile, Test-RemoteSiteManifest, New-DeployManifest, Get-SiteFileManifest, Request-RemoteUpdate, Write-RecycleOrder, Invoke-RecycleOrder, Request-Recycle, Request-RemoteRecycle, Resolve-DbRefreshPlan, Invoke-DbRefreshOrder, Write-DbRefreshOrder, Request-DbRefresh, Request-RemoteDbRefresh, Get-Lane, Get-DbRefreshLock, New-DbRefreshSnapshot, Start-DbRefreshDryRun, Get-DbRefreshDryRunLogPath, Get-XdtAssemblyPath, Get-WebConfigPatch, Invoke-EnvironmentWebConfigPatch, Invoke-WebConfigPatch, Set-PublishSecret, Get-PublishSecretNames, Set-RemotePublishSecret, Get-RemotePublishSecretNames, Stop-DeployQueueItem, Clear-DeployQueue, Stop-RemotePublish, Clear-RemoteQueue -Alias Publish-Update

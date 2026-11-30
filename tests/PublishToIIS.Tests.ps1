@@ -671,9 +671,10 @@ Describe 'Endpoint de despliegue' {
 
         It 'Drain procesa la cola de una en una, escribe resultados y la vacía' {
             Mock -ModuleName PublishToIIS Request-Publish { [pscustomobject]@{ status = 'ok'; message = 'mock' } }
+            # Tres entornos: dos publicaciones del mismo entorno se sustituyen (ver «Sustituir, cancelar y vaciar»).
             $ids = @()
-            foreach ($b in 'uno', 'dos', 'tres') {
-                $ids += (Add-DeployQueueItem -Environment 'devecoesp1' -Branch $b -Execute -DataDir $script:dataDir).runId
+            foreach ($e in 'devecoesp1', 'devecoand1', 'devecoesp2') {
+                $ids += (Add-DeployQueueItem -Environment $e -Branch 'main' -Execute -DataDir $script:dataDir).runId
             }
             $n = Invoke-DeployQueueDrain -DataDir $script:dataDir
             $n | Should -Be 3
@@ -711,6 +712,236 @@ Describe 'Endpoint de despliegue' {
             Invoke-DeployQueueDrain -DataDir $script:dataDir | Out-Null
             (Get-ChildItem $qdir -Filter '*.bad').Count | Should -Be 1
             (Get-DeployResult -RunId $good -DataDir $script:dataDir).status | Should -Be 'ok'
+        }
+    }
+}
+
+Describe 'Sustituir, cancelar y vaciar la cola' {
+    BeforeEach {
+        $script:dataDir = Join-Path ([IO.Path]::GetTempPath()) ("p2iis_cancel_" + [Guid]::NewGuid())
+        New-Item -ItemType Directory -Path $script:dataDir | Out-Null
+        $script:token = 'a' * 64
+        # Que una orden esté en marcha lo dice su resultado, que el drenador escribe al cogerla.
+        $script:enMarcha = {
+            param([string]$RunId)
+            $rdir = Join-Path $script:dataDir 'results'
+            New-Item -ItemType Directory -Path $rdir -Force | Out-Null
+            "{`"status`":`"running`",`"runId`":`"$RunId`"}" | Set-Content (Join-Path $rdir "$RunId.json") -Encoding UTF8
+        }
+    }
+
+    AfterEach {
+        Remove-Item Env:PUBLISHTOIIS_RUNID -ErrorAction SilentlyContinue
+        Remove-Item $script:dataDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Context 'sustituir' {
+        It 'una publicación sustituye a la que espera para el mismo entorno, que acaba como superseded' {
+            $vieja = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main_SI-1' -Execute -DataDir $script:dataDir
+            $nueva = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'next' -Execute -DataDir $script:dataDir
+            @($nueva.superseded) | Should -Be @($vieja.runId)
+            $nueva.position | Should -Be 1
+            (Get-DeployQueue -DataDir $script:dataDir).runId | Should -Be @($nueva.runId)
+            $r = Get-DeployResult -RunId $vieja.runId -DataDir $script:dataDir
+            $r.status | Should -Be 'error'
+            $r.outcome | Should -Be 'superseded'
+            $r.supersededBy | Should -Be $nueva.runId
+            $r.message | Should -BeLike "*'next'*"
+        }
+
+        It 'no sustituye a la de otro entorno, a una que ya corre ni con un dry-run' {
+            $otra = Add-DeployQueueItem -Environment 'devecoand1' -Branch 'main' -Execute -DataDir $script:dataDir
+            $corre = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $corre.runId
+            $espera = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'next' -Execute -DataDir $script:dataDir
+            @($espera.superseded) | Should -BeNullOrEmpty
+            $seco = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'otra' -DataDir $script:dataDir
+            @($seco.superseded) | Should -BeNullOrEmpty
+            @(Get-DeployQueue -DataDir $script:dataDir).Count | Should -Be 4
+            (Get-DeployResult -RunId $otra.runId -DataDir $script:dataDir).status | Should -Be 'queued'
+        }
+
+        It 'POST /api/publish dice en su respuesta a cuál ha sustituido' {
+            $body = '{"environment":"devecoesp1","branch":"main","execute":true}'
+            $a = Invoke-DeployEndpointRequest -Method POST -Path '/api/publish' -Body $body -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $b = Invoke-DeployEndpointRequest -Method POST -Path '/api/publish' -Body $body -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            @($b.body.superseded) | Should -Be @($a.body.runId)
+        }
+    }
+
+    Context 'cancelar' {
+        It 'una orden en cola sale de la cola y acaba como cancelled' {
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            $r = Stop-DeployQueueItem -RunId $item.runId -RequestedBy 'PC-ANA\ana' -DataDir $script:dataDir
+            $r.state | Should -Be 'cancelled'
+            @(Get-DeployQueue -DataDir $script:dataDir).Count | Should -Be 0
+            $res = Get-DeployResult -RunId $item.runId -DataDir $script:dataDir
+            $res.status | Should -Be 'error'
+            $res.outcome | Should -Be 'cancelled'
+            $res.message | Should -BeLike '*PC-ANA\ana*'
+        }
+
+        It 'una en marcha deja la marca y para los procesos de la publicación' {
+            Mock -ModuleName PublishToIIS Stop-PublishOrderChildren { 'MSBuild.exe (123)' }
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $item.runId
+            $r = Stop-DeployQueueItem -RunId $item.runId -RequestedBy 'PC-ANA\ana' -DataDir $script:dataDir
+            $r.state | Should -Be 'cancelling'
+            @($r.stopped) | Should -Be @('MSBuild.exe (123)')
+            Test-Path (Join-Path $script:dataDir "cancel\$($item.runId)") | Should -BeTrue
+            Should -Invoke -ModuleName PublishToIIS Stop-PublishOrderChildren -Times 1 -ParameterFilter { $Lane -eq 'publish' }
+        }
+
+        It 'en pleno cambio de versión del site no se corta' {
+            Mock -ModuleName PublishToIIS Stop-PublishOrderChildren { }
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $item.runId
+            'x' | Set-Content (Join-Path $script:dataDir 'publish-swap.lock')
+            $r = Stop-DeployQueueItem -RunId $item.runId -DataDir $script:dataDir
+            $r.state | Should -Be 'swapping'
+            Test-Path (Join-Path $script:dataDir "cancel\$($item.runId)") | Should -BeFalse
+            Should -Invoke -ModuleName PublishToIIS Stop-PublishOrderChildren -Times 0
+        }
+
+        It 'un refresco de BD en marcha no se corta' {
+            Mock -ModuleName PublishToIIS Stop-PublishOrderChildren { }
+            $r = InModuleScope PublishToIIS -Parameters @{ d = $script:dataDir } {
+                param($d)
+                Stop-RunningDeploy -RunId 'abcdef12-0000' -Lane dbrefresh -RequestedBy 'x' -DataDir $d
+            }
+            $r.state | Should -Be 'refused'
+            Should -Invoke -ModuleName PublishToIIS Stop-PublishOrderChildren -Times 0
+        }
+
+        It 'un runId terminado o desconocido lo dice, y uno con otro formato se rechaza' {
+            $rdir = Join-Path $script:dataDir 'results'
+            New-Item -ItemType Directory -Path $rdir -Force | Out-Null
+            '{"status":"ok","runId":"aaaaaaaa-1111","message":"hecho"}' | Set-Content (Join-Path $rdir 'aaaaaaaa-1111.json') -Encoding UTF8
+            (Stop-DeployQueueItem -RunId 'aaaaaaaa-1111' -DataDir $script:dataDir).state | Should -Be 'finished'
+            (Stop-DeployQueueItem -RunId 'bbbbbbbb-2222' -DataDir $script:dataDir).state | Should -Be 'unknown'
+            { Stop-DeployQueueItem -RunId '*' -DataDir $script:dataDir } | Should -Throw '*formato*'
+        }
+
+        It 'Start-PublishPhase para la publicación con la marca de su orden, salvo con -NoCancelCheck' {
+            $env:PUBLISHTOIIS_RUNID = 'cccccccc-3333'
+            New-Item -ItemType Directory -Path (Join-Path $script:dataDir 'cancel') -Force | Out-Null
+            'ana' | Set-Content (Join-Path $script:dataDir 'cancel\cccccccc-3333')
+            InModuleScope PublishToIIS -Parameters @{ d = $script:dataDir } {
+                param($d)
+                { Start-PublishPhase -Name 'msbuild' -DataDir $d } | Should -Throw "*'msbuild'*"
+                { Start-PublishPhase -Name 'limpieza' -DataDir $d -NoCancelCheck } | Should -Not -Throw
+                { Start-PublishPhase -Name 'fin' -DataDir $d } | Should -Not -Throw
+            }
+            Remove-Item Env:PUBLISHTOIIS_RUNID
+            InModuleScope PublishToIIS -Parameters @{ d = $script:dataDir } {
+                param($d)
+                { Start-PublishPhase -Name 'msbuild' -DataDir $d } | Should -Not -Throw
+                Start-PublishPhase -Name 'fin' -DataDir $d
+            }
+        }
+
+        It 'el drenador pasa el outcome de la tarea a su resultado y borra la marca' {
+            Mock -ModuleName PublishToIIS Request-Publish { [pscustomobject]@{ status = 'error'; outcome = 'cancelled'; message = 'Cancelada por ana' } }
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            New-Item -ItemType Directory -Path (Join-Path $script:dataDir 'cancel') -Force | Out-Null
+            'ana' | Set-Content (Join-Path $script:dataDir "cancel\$($item.runId)")
+            Invoke-DeployQueueDrain -DataDir $script:dataDir | Out-Null
+            $res = Get-DeployResult -RunId $item.runId -DataDir $script:dataDir
+            $res.outcome | Should -Be 'cancelled'
+            $res.status | Should -Be 'error'
+            Test-Path (Join-Path $script:dataDir "cancel\$($item.runId)") | Should -BeFalse
+        }
+    }
+
+    Context 'vaciar' {
+        It 'sin -IncludeRunning cancela lo que espera y deja la que corre' {
+            Mock -ModuleName PublishToIIS Stop-PublishOrderChildren { }
+            $corre = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $corre.runId
+            $a = Add-DeployQueueItem -Environment 'devecoand1' -Branch 'main' -Execute -DataDir $script:dataDir
+            $b = Add-DeployQueueItem -Environment 'devecoesp2' -Branch 'main' -Execute -DataDir $script:dataDir
+            $r = Clear-DeployQueue -DataDir $script:dataDir
+            ($r.results | Where-Object state -eq 'cancelled').runId | Should -Be @($a.runId, $b.runId)
+            ($r.results | Where-Object runId -eq $corre.runId).state | Should -Be 'running'
+            Should -Invoke -ModuleName PublishToIIS Stop-PublishOrderChildren -Times 0
+        }
+
+        It 'con -IncludeRunning aborta también la que corre' {
+            Mock -ModuleName PublishToIIS Stop-PublishOrderChildren { }
+            $corre = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $corre.runId
+            $r = Clear-DeployQueue -IncludeRunning -DataDir $script:dataDir
+            ($r.results | Where-Object runId -eq $corre.runId).state | Should -Be 'cancelling'
+        }
+    }
+
+    Context 'endpoint' {
+        It 'POST /api/cancel con runId cancela; desconocido 404; sin runId válido 400' {
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body "{`"runId`":`"$($item.runId)`",`"requestedBy`":`"PC-ANA\\ana`"}" `
+                -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 200
+            $r.body.state | Should -Be 'cancelled'
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body '{"runId":"dddddddd-4444"}' `
+                -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 404
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body '{"runId":"*"}' `
+                -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 400
+        }
+
+        It 'POST /api/cancel en pleno cambio de versión responde 409' {
+            $item = Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir
+            & $script:enMarcha $item.runId
+            'x' | Set-Content (Join-Path $script:dataDir 'publish-swap.lock')
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body "{`"runId`":`"$($item.runId)`"}" `
+                -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 409
+            $r.body.state | Should -Be 'swapping'
+        }
+
+        It 'POST /api/cancel con all vacía la cola' {
+            Add-DeployQueueItem -Environment 'devecoesp1' -Branch 'main' -Execute -DataDir $script:dataDir | Out-Null
+            Add-DeployQueueItem -Environment 'devecoand1' -Branch 'main' -Execute -DataDir $script:dataDir | Out-Null
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body '{"all":true}' `
+                -Token $script:token -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 200
+            @($r.body.results).Count | Should -Be 2
+            @(Get-DeployQueue -DataDir $script:dataDir).Count | Should -Be 0
+        }
+
+        It 'POST /api/cancel exige token' {
+            $r = Invoke-DeployEndpointRequest -Method POST -Path '/api/cancel' -Body '{"all":true}' `
+                -Token 'malo' -ExpectedToken $script:token -DataDir $script:dataDir
+            $r.status | Should -Be 401
+        }
+    }
+
+    Context 'clientes' {
+        It 'Stop-RemotePublish manda runId y requestedBy a /api/cancel' {
+            Mock -ModuleName PublishToIIS Invoke-RestMethod { [pscustomobject]@{ runId = 'r1'; state = 'cancelled' } }
+            $r = Stop-RemotePublish -Url 'http://ep.test' -Token 't' -RunId 'eeeeeeee-5555' -RequestedBy 'PC-ANA\ana'
+            $r.state | Should -Be 'cancelled'
+            Should -Invoke -ModuleName PublishToIIS Invoke-RestMethod -Times 1 -ParameterFilter {
+                $Uri -eq 'http://ep.test/api/cancel' -and ([Text.Encoding]::UTF8.GetString($Body) -like '*"runId":"eeeeeeee-5555"*') -and
+                ([Text.Encoding]::UTF8.GetString($Body) -like '*"requestedBy":"PC-ANA\\ana"*')
+            }
+        }
+
+        It 'Clear-RemoteQueue -IncludeRunning manda all e includeRunning' {
+            Mock -ModuleName PublishToIIS Invoke-RestMethod { [pscustomobject]@{ results = @([pscustomobject]@{ runId = 'r1'; state = 'cancelled' }) } }
+            $r = Clear-RemoteQueue -Url 'http://ep.test' -Token 't' -IncludeRunning
+            @($r).Count | Should -Be 1
+            Should -Invoke -ModuleName PublishToIIS Invoke-RestMethod -Times 1 -ParameterFilter {
+                ([Text.Encoding]::UTF8.GetString($Body) -like '*"all":true*') -and ([Text.Encoding]::UTF8.GetString($Body) -like '*"includeRunning":true*')
+            }
+        }
+
+        It 'Wait-RemoteResult termina con una orden sustituida y la devuelve con su outcome' {
+            Mock -ModuleName PublishToIIS Invoke-RestMethod { [pscustomobject]@{ status = 'error'; outcome = 'superseded'; message = 'Sustituida' } }
+            Mock -ModuleName PublishToIIS Start-Sleep { }
+            $r = InModuleScope PublishToIIS { Wait-RemoteResult -Url 'http://ep.test' -Headers @{} -RunId 'r1' -PollSeconds 0 }
+            $r.outcome | Should -Be 'superseded'
         }
     }
 }
