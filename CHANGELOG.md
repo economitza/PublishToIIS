@@ -6,6 +6,25 @@ Novedades reseñables de PublishToIIS. Formato basado en
 **contador de push**: cada push sube el tercer dígito (patch) vía
 `tools\Push-Release.ps1` (`-Minor`/`-Major` suben ese nivel y reinician los de abajo).
 
+## [0.19.0] - 2026-11-30
+
+### Added
+- **Una publicación sustituye a la que espera para el mismo entorno**: al encolar una publicación con `-Execute`, las
+  que esperaban turno para ese entorno salen de la cola con `outcome: superseded`. La que ya corre sigue. El 30/11 una
+  rama ya integrada en `next` ocupó media hora el 76 delante de la publicación de `next` en el mismo entorno.
+- **Cancelar y vaciar la cola**: `POST /api/cancel` con `{"runId": …}` o `{"all": true, "includeRunning": bool}`, y
+  los clientes `Stop-RemotePublish` y `Clear-RemoteQueue` (en local, `Stop-DeployQueueItem` y `Clear-DeployQueue`).
+  Una orden en cola sale; una en marcha se aborta parando los procesos que lanzó y se detiene en la fase en curso con
+  el site intacto. No se corta durante el cambio de versión del site (409) ni un refresco de BD.
+- **Duración de cada fase en el transcript** (`[fase] msbuild: 18:42`), para ver dónde se va el tiempo de una
+  publicación.
+
+### Changed
+- Una orden sustituida o cancelada termina con `status: error` y el campo `outcome`: los clientes que solo conocen
+  `ok`/`error` dejan de esperar, y los nuevos la pintan en amarillo.
+- Encolar, sustituir, cancelar y que el drenador coja la siguiente van bajo un candado de fichero de la cola.
+- El checkout quita un `.git\index.lock` que haya dejado una ejecución abortada, si no hay ningún git en marcha.
+
 ## [0.18.2] - 2026-11-23
 
 ### Fixed

@@ -197,6 +197,30 @@ Uso rápido:
   5.1 es quien ejecuta `Install.ps1` y el registro de la tarea. Hay dos pruebas
   en `tests/` que fallan si aparece un fichero sin BOM o con mojibake ya escrito.
 
+## Sustituir, cancelar y vaciar la cola
+
+La cola del endpoint publica de una en una, y en el 76 una publicación del e-market tarda unos 20 minutos. Para que
+una orden que ya sobra no ocupe ese tiempo:
+
+- **Una publicación sustituye a la que espera para el mismo entorno.** Al encolar una publicación de verdad
+  (`-Execute`), las que esperaban turno para ese entorno salen de la cola; la que ya corre sigue, y un dry-run no
+  sustituye a nada. La respuesta de `POST /api/publish` trae `superseded` con sus runId, y el cliente lo dice.
+- **Cancelar una orden**: `Stop-RemotePublish -Server deployments-76 -RunId <runId>` (`POST /api/cancel` con
+  `{"runId": …}`). En cola, la quita. En marcha, la aborta: deja la marca `cancel\<runId>` y para los procesos que
+  lanzó la publicación (MSBuild, git, nuget, robocopy…), nunca la tarea. La publicación se detiene en lo que hacía o
+  en el siguiente cambio de fase, con el site intacto, porque construye en `<site>_releasing`. Durante el cambio de
+  versión del site (`publish-swap.lock`, del pool parado al pool arrancado) no se corta: responde 409 `swapping`. Un
+  refresco de BD en marcha tampoco (`refused`): dejaría la base de datos a medias.
+- **Vaciar la cola**: `Clear-RemoteQueue -Server deployments-76` cancela todo lo que espera, y con
+  `-IncludeRunning` aborta también lo que corre (`POST /api/cancel` con `{"all": true, "includeRunning": true}`).
+- **Cómo lo ve quien esperaba**: una orden sustituida o cancelada termina con `status: error` y
+  `outcome: superseded|cancelled`. Así los clientes antiguos, que solo conocen `ok` y `error`, dejan de esperar; los
+  nuevos la pintan en amarillo con su nombre (`RESULT: superseded …`), porque no es un fallo.
+- **Las fases de cada publicación, con su duración**: el transcript escribe `[fase] <nombre>: mm:ss` al acabar cada
+  una (preparación, checkout, nuget restore, msbuild, configuración del site, sello y manifiesto, cambio de versión,
+  limpieza). Son también los puntos en los que se atiende una cancelación.
+- En local, lo mismo con `Stop-DeployQueueItem -RunId` y `Clear-DeployQueue [-IncludeRunning]`.
+
 ## Refrescar la BD de un entorno de test
 
 `Request-RemoteDbRefresh -Server deployments-76 -Environment devecoesp1`
@@ -339,6 +363,13 @@ Integración en solución .NET Framework:
   `172.31.0.244`, así que refrescar uno refresca los cuatro (los de Marc y Joan incluidos) y el
   refresco los para a todos. Ese servidor no está en `allowedTargetServers` del `config.json` de
   `db-refresh`: declararlo servidor de test es decisión de Joaquim, no se añade por iniciativa propia.
+- **Sustituir, cancelar y vaciar la cola (0.19.0)**: ver su sección. Gotchas: (a) la orden en marcha sigue en
+  `queue\` hasta acabar, y la distingue su `results\<runId>.json` en `running` (`Test-DeployRunning`); (b) el aborto
+  busca la tarea por la línea de órdenes (`Run-PublishOrder.ps1`, con `-Lane dbrefresh` el refresco) y para solo sus
+  descendientes, sin su `conhost`; la tarea escribe el resultado como `cancelled` porque ve la marca
+  `cancel\<runId>`; (c) la orden en curso la conoce la publicación por `PUBLISHTOIIS_RUNID`: fuera de una orden,
+  `Start-PublishPhase` solo cronometra; (d) los clientes viejos ven una orden sustituida como `error` y paran: no
+  se rompe nada al actualizar solo el servidor.
 - **Hotfix en caliente (PublishToIIS 0.6.0, 19/09/2026)**: para ITERAR en un entorno de
   test no se republica — `Invoke-Hotfix -Environment <env> [-Execute]` copia sobre el site
   vivo solo el delta contra el commit de su `deploy-info.json` (dry-run por defecto; el
