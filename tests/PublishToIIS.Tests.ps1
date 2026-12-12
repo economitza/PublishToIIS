@@ -3543,6 +3543,14 @@ Describe 'Publicar sin fetch (sinFetch)' {
         "$(& git -C $repo rev-parse --short HEAD)".Trim() | Should -Be $antes
     }
 
+    It 'Read-PublishOrder conserva sinFetch de la orden (y por defecto es false)' {
+        $orden = Join-Path $script:repoSf 'publish-order.json'
+        '{"environment":"dev-joaquim-local","branch":"next","execute":true,"sinFetch":true}' | Set-Content $orden -Encoding UTF8
+        (Read-PublishOrder -Path $orden).sinFetch | Should -BeTrue
+        '{"environment":"dev-joaquim-local","branch":"next","execute":true}' | Set-Content $orden -Encoding UTF8
+        (Read-PublishOrder -Path $orden).sinFetch | Should -BeFalse
+    }
+
     It 'con sinFetch no hay fetch ni checkout, y la orden lo lleva hasta Invoke-DeployOrder' {
         $mod = Get-Content (Join-Path $PSScriptRoot '..\src\PublishToIIS.psm1') -Raw
         $rama = $mod.Substring($mod.IndexOf('if ($SinFetch) {'), $mod.IndexOf('else {', $mod.IndexOf('if ($SinFetch) {')) - $mod.IndexOf('if ($SinFetch) {'))

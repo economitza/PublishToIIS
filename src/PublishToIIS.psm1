@@ -3420,6 +3420,7 @@ function Read-PublishOrder {
         runId             = [string]$raw.runId
         requestedBy       = [string]$raw.requestedBy
         environmentDef    = $raw.environmentDef
+        sinFetch          = [bool]$raw.sinFetch
     }
 }
 
