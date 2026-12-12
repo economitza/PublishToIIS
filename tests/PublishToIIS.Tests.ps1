@@ -3513,3 +3513,43 @@ Describe 'Subaplicaciones (tools/deploy/iis-subapps.json)' {
         $src.IndexOf('Initialize-IisSubApplication') | Should -BeGreaterThan $src.IndexOf('$swapCompleted = $true')
     }
 }
+
+Describe 'Publicar sin fetch (sinFetch)' {
+    # Con el remoto caido se publica la rama local tal cual: ni fetch ni checkout, y
+    # solo si el repo ya esta en la rama pedida, para no cambiarle el HEAD a nadie.
+    BeforeEach {
+        $script:repoSf = Join-Path ([IO.Path]::GetTempPath()) ("p2iis_sinfetch_" + [Guid]::NewGuid())
+        New-Item -ItemType Directory -Path $script:repoSf -Force | Out-Null
+        & git -C $script:repoSf init -q -b otra 2>$null
+        & git -C $script:repoSf -c user.name=t -c user.email=t@t commit -q --allow-empty -m inicial 2>$null
+    }
+
+    AfterEach {
+        Remove-Item $script:repoSf -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'no deja publicar si el repo esta en otra rama, y no le cambia la rama' {
+        $repo = $script:repoSf
+        { InModuleScope PublishToIIS -Parameters @{ repo = $repo } { Assert-SinFetchBranch -Repo $repo -Branch 'next' } } |
+            Should -Throw '*sinFetch*'
+        "$(& git -C $repo branch --show-current)".Trim() | Should -Be 'otra'
+    }
+
+    It 'devuelve la punta de la rama en la que ya esta el repo sin tocar git' {
+        $repo = $script:repoSf
+        $antes = "$(& git -C $repo rev-parse --short HEAD)".Trim()
+        $punta = InModuleScope PublishToIIS -Parameters @{ repo = $repo } { Assert-SinFetchBranch -Repo $repo -Branch 'otra' }
+        $punta | Should -BeLike "$antes *"
+        "$(& git -C $repo rev-parse --short HEAD)".Trim() | Should -Be $antes
+    }
+
+    It 'con sinFetch no hay fetch ni checkout, y la orden lo lleva hasta Invoke-DeployOrder' {
+        $mod = Get-Content (Join-Path $PSScriptRoot '..\src\PublishToIIS.psm1') -Raw
+        $rama = $mod.Substring($mod.IndexOf('if ($SinFetch) {'), $mod.IndexOf('else {', $mod.IndexOf('if ($SinFetch) {')) - $mod.IndexOf('if ($SinFetch) {'))
+        $rama | Should -Match 'Assert-SinFetchBranch'
+        $rama | Should -Not -Match 'fetch --prune'
+        $rama | Should -Not -Match 'Invoke-RefCheckout'
+        $run = Get-Content (Join-Path $PSScriptRoot '..\tools\Run-PublishOrder.ps1') -Raw
+        $run | Should -Match 'if \(\$order\.sinFetch\) \{ \$deployArgs\.SinFetch = \$true \}'
+    }
+}

@@ -6,6 +6,11 @@ Novedades reseñables de PublishToIIS. Formato basado en
 **contador de push**: cada push sube el tercer dígito (patch) vía
 `tools\Push-Release.ps1` (`-Minor`/`-Major` suben ese nivel y reinician los de abajo).
 
+## [Unreleased]
+
+### Added
+- **Publicar sin fetch cuando el remoto no responde**: una orden con `"sinFetch": true` publica la rama local tal como está, sin `git fetch` ni checkout, y solo si el repo ya está en esa rama (si no, falla sin tocar git). El 12/12 GitLab estuvo caído horas y ninguna orden podía publicar en el IIS local lo ya commiteado.
+
 ## [0.19.0] - 2026-11-30
 
 ### Added

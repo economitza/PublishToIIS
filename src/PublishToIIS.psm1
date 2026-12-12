@@ -1652,6 +1652,24 @@ function Test-CommitRef {
     return [bool]($Ref -match '^[0-9a-fA-F]{7,40}$')
 }
 
+function Assert-SinFetchBranch {
+    <#
+    .SYNOPSIS
+        Para publicar sin fetch (orden con sinFetch): comprueba que el repo ya está en
+        la rama pedida y devuelve su punta («hash fecha»). Sin fetch no se cambia de
+        rama: el repo puede ser el worktree de trabajo de alguien.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Branch
+    )
+    $actual = "$(& git -C $Repo branch --show-current)".Trim()
+    if ($actual -ne $Branch) {
+        throw "sinFetch: $Repo está en '$actual', no en '$Branch'. Sin fetch no se cambia de rama: se publica solo la rama que ya tiene el repo."
+    }
+    return "$(& git -C $Repo log -1 --format='%h %ci')".Trim()
+}
+
 function Invoke-RefCheckout {
     <#
     .SYNOPSIS
@@ -2455,7 +2473,11 @@ function Invoke-DeployOrder {
         # Definicion de entorno ad hoc (worktree efimero) que viaja en la orden:
         # sustituye a la config central para ESTA ejecucion. Mismo dominio de
         # confianza: quien escribe la orden tambien puede editar environments.json.
-        [psobject]$EnvironmentDef
+        [psobject]$EnvironmentDef,
+        # Sin fetch ni checkout: publica el arbol tal como esta, y solo si el repo ya
+        # esta en $Branch. Para cuando el remoto no responde y hay que probar lo que ya
+        # esta commiteado en local. No toca git, asi que no repone la rama a origin.
+        [switch]$SinFetch
     )
 
     $ErrorActionPreference = 'Stop'
@@ -2556,11 +2578,17 @@ function Invoke-DeployOrder {
     $env:GIT_TERMINAL_PROMPT = '0'
     if (-not $env:GIT_SSH_COMMAND) { $env:GIT_SSH_COMMAND = 'ssh -oBatchMode=yes -oStrictHostKeyChecking=accept-new' }
     try {
-        & git -C $repo fetch --prune
-        if ($LASTEXITCODE) { throw "git fetch falló (código $LASTEXITCODE). Si pide credenciales u host key, ejecuta 'git -C $repo fetch' una vez a mano con el mismo usuario." }
-        # Rama: se repone a la punta de origin. SHA: HEAD desacoplado (Invoke-RefCheckout).
-        $modo = Invoke-RefCheckout -Repo $repo -Ref $Branch
-        Write-Host "Checkout hecho ($modo)." -ForegroundColor Gray
+        if ($SinFetch) {
+            $punta = Assert-SinFetchBranch -Repo $repo -Branch $Branch
+            Write-Warning "sinFetch: sin git fetch ni checkout; se publica la rama local '$Branch' tal como está ($punta), con lo que tenga el árbol de trabajo."
+        }
+        else {
+            & git -C $repo fetch --prune
+            if ($LASTEXITCODE) { throw "git fetch falló (código $LASTEXITCODE). Si pide credenciales u host key, ejecuta 'git -C $repo fetch' una vez a mano con el mismo usuario. Si el remoto está caído y la rama ya está en local, la orden admite sinFetch: true." }
+            # Rama: se repone a la punta de origin. SHA: HEAD desacoplado (Invoke-RefCheckout).
+            $modo = Invoke-RefCheckout -Repo $repo -Ref $Branch
+            Write-Host "Checkout hecho ($modo)." -ForegroundColor Gray
+        }
     }
     finally {
         $env:GIT_TERMINAL_PROMPT = $gitEnvPrev.GIT_TERMINAL_PROMPT

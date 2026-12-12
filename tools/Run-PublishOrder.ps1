@@ -120,6 +120,8 @@ try {
         }
         # Entorno ad hoc (worktree efimero): la definicion viaja en la propia orden
         if ($order.environmentDef) { $deployArgs.EnvironmentDef = $order.environmentDef }
+        # Remoto caido: publicar la rama local sin fetch ni checkout (solo si el repo ya esta en ella)
+        if ($order.sinFetch) { $deployArgs.SinFetch = $true }
         Invoke-DeployOrder @deployArgs
 
         Write-Host 'RESULT: OK'
