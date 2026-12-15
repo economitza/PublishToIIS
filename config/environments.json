@@ -2,6 +2,7 @@
   "defaultEnvironment": "dev-joaquim-local",
   "servers": {
     "deployments-76": { "endpointUrl": "https://deployments-76.economitza.com" },
+    "deveco-deployments": { "endpointUrl": "https://deveco-deployments.economitza.com" },
     "portatil": { "endpointUrl": "http://127.0.0.1:8770" }
   },
   "environments": {
