@@ -9,6 +9,7 @@ Novedades reseñables de PublishToIIS. Formato basado en
 ## [Unreleased]
 
 ### Added
+- **Copia en el GitLab de RC al día en cada push**: `tools\Push-Release.ps1` termina llamando a `tools\Sync-GitLab.ps1`, que lleva la versión a la rama `claude-mantaining` de `economitza/customeconomitza/publishtoiis` con un commit de unión (el código de HEAD más el `.gitlab-ci.yml` propio de GitLab) que avanza sin forzar; de ahí pasa a `main`, protegida, por MR. Las dos historias nacieron por separado y no tienen ancestro común.
 - **Publicar sin fetch cuando el remoto no responde**: una orden con `"sinFetch": true` publica la rama local tal como está, sin `git fetch` ni checkout, y solo si el repo ya está en esa rama (si no, falla sin tocar git). El 12/12 GitLab estuvo caído horas y ninguna orden podía publicar en el IIS local lo ya commiteado.
 
 ## [0.19.0] - 2026-11-30

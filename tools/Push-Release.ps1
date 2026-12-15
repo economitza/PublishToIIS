@@ -9,7 +9,8 @@
 #   .\Push-Release.ps1 -DryRun    # solo muestra el salto, no toca nada
 #
 # Flujo: commitea PRIMERO tu trabajo; luego este helper anade el commit del bump
-# y hace git push (que sube tu trabajo y el bump juntos).
+# y hace git push (que sube tu trabajo y el bump juntos). Despues lleva la version a la rama
+# claude-mantaining del GitLab de RC con Sync-GitLab.ps1 (de ahi pasa a main por MR).
 [CmdletBinding()]
 param(
     [switch]$Minor,
@@ -49,3 +50,8 @@ if ($LASTEXITCODE) { throw "git commit fallo (codigo $LASTEXITCODE)." }
 & git -C $repo push
 if ($LASTEXITCODE) { throw "git push fallo (codigo $LASTEXITCODE). El bump esta commiteado en local; reintenta el push a mano." }
 Write-Host "Pusheado como v$new." -ForegroundColor Green
+
+# La copia del GitLab de RC sigue a GitHub en el mismo paso: si falla, GitHub ya esta subido
+# y basta con relanzar tools\Sync-GitLab.ps1.
+try { & (Join-Path $PSScriptRoot 'Sync-GitLab.ps1') }
+catch { Write-Warning "GitHub subido, pero no se pudo sincronizar GitLab: $($_.Exception.Message) Relanza tools\Sync-GitLab.ps1." }

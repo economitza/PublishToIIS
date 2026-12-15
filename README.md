@@ -173,6 +173,13 @@ Uso rápido:
   `chore(release): vX.Y.Z` y pushea en un paso. `-Minor`/`-Major` suben ese nivel
   reiniciando los de abajo; `-DryRun` solo muestra el salto. Commitea tu trabajo
   primero y luego lanza el helper (sube tu trabajo y el bump juntos).
+  Al terminar llama a `tools\Sync-GitLab.ps1`, que lleva la versión a la rama
+  `claude-mantaining` de la copia del GitLab de RC
+  (`economitza/customeconomitza/publishtoiis`) con un commit de unión: el código de
+  HEAD más el `.gitlab-ci.yml` propio de GitLab, que avanza sin forzar. A `main`,
+  protegida, pasa por la MR abierta desde esa rama, que fusiona un Maintainer. Si la
+  sincronización falla, GitHub ya está subido: se relanza `Sync-GitLab.ps1` (`-DryRun`
+  dice qué haría). Las dos historias nacieron por separado y no tienen ancestro común.
 
 - Alta de un entorno sin editar el JSON a mano: `tools\Add-PublishEnvironment.ps1`
   pregunta los campos por consola (Name obligatorio; Origin/Destination/AppPool/
